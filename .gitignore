@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+*.env
+customer.db
+*.sqlite*
+/tmp/customer_uploads/
+.DS_Store
+.vscode/
