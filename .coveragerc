@@ -1,0 +1,15 @@
+[run]
+source =
+    main
+    db
+    models
+omit =
+    tests/*
+    .venv/*
+    **/site-packages/**
+branch = True
+parallel = True
+
+[report]
+show_missing = True
+skip_empty = True

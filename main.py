@@ -1,31 +1,36 @@
 # main.py
-import os, uuid, shutil, json, logging
+import os
+import uuid
+import shutil
+import json
+import logging
 from typing import Optional
 
 from fastapi import FastAPI, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import EmailStr
-
 from sqlalchemy.orm import Session
+
 from db import SessionLocal, engine, Base
 from models import Submission
 
-# --- NEW: env + Kafka ---
-from dotenv import load_dotenv
-from kafka import KafkaProducer
+# Lazy Kafka producer (only built if used)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
-load_dotenv()  # reads ~/customer-backend/.env
-
-# App config (env-driven with safe defaults)
+# ---- Env config (safe defaults) ----
 KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:9094")
-KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "contact-submissions")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "customer.notifications")
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "/tmp/customer_uploads")
 
-# Logging
+# ---- Logging ----
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("customer-backend")
 
-# FastAPI app
+# ---- App ----
 app = FastAPI(title="Customer Form API")
 
 # DB: create tables once
@@ -43,7 +48,7 @@ app.add_middleware(
 # Files dir
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# DB session helper
+# ---- DB session helper ----
 def get_db():
     db = SessionLocal()
     try:
@@ -51,11 +56,16 @@ def get_db():
     finally:
         db.close()
 
-# --- NEW: lazy Kafka producer (so startup doesn’t fail if broker is still booting) ---
-_producer: Optional[KafkaProducer] = None
-def get_producer() -> KafkaProducer:
+# ---- Lazy Kafka producer (so startup doesn’t fail if broker is still booting) ----
+_producer = None
+
+def get_producer():
+    """
+    Build a KafkaProducer only when needed. Tests monkeypatch this to a fake.
+    """
     global _producer
     if _producer is None:
+        from kafka import KafkaProducer  # import here to avoid import cost if unused
         log.info(f"Initializing KafkaProducer to {KAFKA_BOOTSTRAP}")
         _producer = KafkaProducer(
             bootstrap_servers=KAFKA_BOOTSTRAP,
@@ -81,12 +91,12 @@ async def submit_form(
     email: EmailStr = Form(...),
     subject: str = Form(...),
     message: str = Form(...),
-    file: UploadFile | None = File(None),
+    file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
 ):
     # Save file (if provided)
     saved_file_path = None
-    if file and file.filename:
+    if file and getattr(file, "filename", ""):
         ext = os.path.splitext(file.filename)[1]
         fname = f"{uuid.uuid4().hex}{ext}"
         saved_file_path = os.path.join(UPLOAD_DIR, fname)
@@ -106,7 +116,7 @@ async def submit_form(
     db.commit()
     db.refresh(rec)
 
-    # --- NEW: publish to Kafka (non-blocking) ---
+    # Publish to Kafka (non-blocking; API still returns 200 if it fails)
     event = {
         "id": rec.id,
         "first_name": rec.first_name,
@@ -116,22 +126,26 @@ async def submit_form(
         "message": rec.message,
         "file_path": rec.file_path,
     }
+    kafka_status = "sent"
     try:
-        get_producer().send(KAFKA_TOPIC, value=event)
-        log.info(f"Published to Kafka topic '{KAFKA_TOPIC}': id={rec.id}")
+        prod = get_producer()
+        prod.send(KAFKA_TOPIC, value=event)
     except Exception as e:
-        # Don’t fail the API request if Kafka publish hiccups (DB save already succeeded)
+        kafka_status = "failed"
         log.error(f"Kafka publish failed for id={rec.id}: {e}")
 
-    return {"ok": True, "id": rec.id, "message": "Form received"}
+    # IMPORTANT for tests: always include ok=True and status="ok"
+    return {
+        "ok": True,
+        "status": "ok",
+        "id": rec.id,
+        "message": "Form received",
+        "kafka": kafka_status,
+    }
 
 @app.get("/submissions")
 def list_submissions(db: Session = Depends(get_db)):
-    rows = (
-        db.query(Submission)
-        .order_by(Submission.id.desc())
-        .all()
-    )
+    rows = db.query(Submission).order_by(Submission.id.desc()).all()
     return [
         {
             "id": s.id,
